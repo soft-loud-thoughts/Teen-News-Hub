@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1" />
+    <title>Teen News Hub</title>
+    <meta name="description" content="Teen News Hub covers global politics, health, entertainment, science, and engaging stories written for teens aged 13-19." />
+    <meta name="robots" content="index, follow" />
+    <!--head-tags-->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  </head>
+  <body>
+    <div id="root"><!--app-html--></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
+artifacts/teen-news/server.ts
+
+import express from "express";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath, pathToFileURL } from "url";
+import type { ViteDevServer } from "vite";
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const isProd = process.env.NODE_ENV === "production";
+const rawPort = process.env.PORT;
+if (!rawPort) throw new Error("PORT env var is required");
+const port = Number(rawPort);
+if (Number.isNaN(port) || port <= 0) throw new Error(`Invalid PORT: "${rawPort}"`);
+const basePath = (process.env.BASE_PATH ?? "/").replace(/\/$/, "") || "/";
+const basePrefix = basePath === "/" ? "" : basePath;
+const API_BASE = "http://localhost:80/api";
+function getSiteUrl(req: express.Request): string {
+  const domain = process.env.REPLIT_DOMAINS?.split(",")[0];
+  if (domain) return `https://${domain}`;
+  return `${req.protocol}://${req.get("host")}`;
+}
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+type PageMeta = {
+  title: string;
+  description: string;
+  canonical: string;
+  ogType: string;
+  ogImage?: string;
+  jsonLd?: object;
+};
+async function getPageMeta(urlPath: string, siteUrl: string): Promise<PageMeta> {
+  const cleanPath = urlPath.split("?")[0].slice(basePrefix.length) || "/";
+  const articleMatch = cleanPath.match(/^\/articles\/([^/]+)/);
+  if (articleMatch) {
+    const id = articleMatch[1];
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${API_BASE}/articles/${id}`, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const article = await res.json() as {
+          title: string;
+          summary: string;
+          publishedAt: string;
+          imageUrl?: string | null;
+        };
+        return {
+          title: `${article.title} — Teen News Hub`,
+          description: article.summary,
+          canonical: `${siteUrl}${basePrefix}/articles/${id}`,
+          ogType: "article",
+          ogImage: article.imageUrl ?? undefined,
+          jsonLd: {
+            "@context": "https://schema.org",
+            "@type": "NewsArticle",
+            headline: article.title,
+            description: article.summary,
+            datePublished: article.publishedAt,
+            ...(article.imageUrl && { image: [article.imageUrl] }),
+            publisher: {
+              "@type": "Organization",
+              name: "Teen News Hub",
+              logo: { "@type": "ImageObject", url: `${siteUrl}/favicon.svg` },
+            },
+            mainEntityOfPage: {
+              "@type": "WebPage",
+              "@id": `${siteUrl}${basePrefix}/articles/${id}`,
+            },
+          },
+        };
+      }
+    } catch {
+      // fall through to default
+    }
+  }
+  return {
+    title: "Teen News Hub — News for Teens",
+    description:
+      "Teen News Hub covers global politics, health, entertainment, science, and engaging stories written for teens aged 13–19.",
+    canonical: `${siteUrl}${basePrefix}/`,
+    ogType: "website",
+  };
+}
+function buildHeadTags(meta: PageMeta): string {
+  const lines: string[] = [
+    `<link rel="canonical" href="${escapeHtml(meta.canonical)}" />`,
+    `<meta property="og:title" content="${escapeHtml(meta.title)}" />`,
+    `<meta property="og:description" content="${escapeHtml(meta.description)}" />`,
+    `<meta property="og:type" content="${meta.ogType}" />`,
+    `<meta property="og:url" content="${escapeHtml(meta.canonical)}" />`,
+    meta.ogImage ? `<meta property="og:image" content="${escapeHtml(meta.ogImage)}" />` : "",
+    `<meta name="twitter:card" content="${meta.ogImage ? "summary_large_image" : "summary"}" />`,
+    `<meta name="twitter:title" content="${escapeHtml(meta.title)}" />`,
+    `<meta name="twitter:description" content="${escapeHtml(meta.description)}" />`,
+    meta.ogImage ? `<meta name="twitter:image" content="${escapeHtml(meta.ogImage)}" />` : "",
+    meta.jsonLd
+      ? `<script type="application/ld+json">${JSON.stringify(meta.jsonLd)}</script>`
+      : "",
+  ];
+  return lines.filter(Boolean).join("\n    ");
+}
+async function bootstrap() {
+  const app = express();
+  let vite: ViteDevServer | null = null;
+  // Dynamic robots.txt — must be before static/vite middleware
+  app.get(`${basePrefix}/robots.txt`, (req, res) => {
+    const siteUrl = getSiteUrl(req);
+    res
+      .set("Content-Type", "text/plain")
+      .send(`User-agent: *\nAllow: /\nSitemap: ${siteUrl}${basePrefix}/sitemap.xml\n`);
+  });
+  // Dynamic sitemap.xml
+  app.get(`${basePrefix}/sitemap.xml`, async (req, res) => {
+    const siteUrl = getSiteUrl(req);
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const apiRes = await fetch(`${API_BASE}/articles`, { signal: controller.signal });
+      clearTimeout(timer);
+      const articles: Array<{ id: string; publishedAt: string }> = apiRes.ok
+        ? await apiRes.json()
+        : [];
+      type UrlEntry = { loc: string; changefreq: string; priority: string; lastmod?: string };
+      const urls: UrlEntry[] = [
+        { loc: `${siteUrl}${basePrefix}/`, changefreq: "daily", priority: "1.0" },
+        ...articles.map((a) => ({
+          loc: `${siteUrl}${basePrefix}/articles/${a.id}`,
+          changefreq: "weekly",
+          priority: "0.8",
+          lastmod: a.publishedAt.split("T")[0],
+        })),
+      ];
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls
+  .map(
+    ({ loc, changefreq, priority, lastmod }) => `  <url>
+    <loc>${loc}</loc>${lastmod ? `\n    <lastmod>${lastmod}</lastmod>` : ""}
+    <changefreq>${changefreq}</changefreq>
+    <priority>${priority}</priority>
+  </url>`,
+  )
+  .join("\n")}
+</urlset>`;
+      res.set("Content-Type", "application/xml").send(xml);
+    } catch {
+      res.status(500).send("Error generating sitemap");
+    }
+  });
+  if (!isProd) {
+    const { createServer } = await import("vite");
+    vite = await createServer({
+      configFile: path.resolve(__dirname, "vite.config.ts"),
+      server: { middlewareMode: true },
+      appType: "custom",
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(
+      basePath,
+      express.static(path.resolve(__dirname, "dist/public"), { index: false }),
+    );
+  }
+  app.use(async (req, res, next) => {
+    const url = req.originalUrl;
+    try {
+      let template: string;
+      let render: (url: string, base: string) => { html: string };
+      if (!isProd) {
+        template = fs.readFileSync(path.resolve(__dirname, "index.html"), "utf-8");
+        template = await vite!.transformIndexHtml(url, template);
+        const mod = await vite!.ssrLoadModule("/src/entry-server.tsx");
+        render = mod.render;
+      } else {
+        template = fs.readFileSync(
+          path.resolve(__dirname, "dist/public/index.html"),
+          "utf-8",
+        );
+        const entryUrl = pathToFileURL(
+          path.resolve(__dirname, "dist/server/entry-server.js"),
+        ).href;
+        const mod = await import(entryUrl);
+        render = mod.render;
+      }
+      const siteUrl = getSiteUrl(req);
+      const [{ html: appHtml }, meta] = await Promise.all([
+        Promise.resolve(render(url, basePath)),
+        getPageMeta(url, siteUrl),
+      ]);
+      const headTags = buildHeadTags(meta);
+      const fullHtml = template
+        .replace("<!--app-html-->", appHtml)
+        .replace("<!--head-tags-->", headTags)
+        .replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(meta.title)}</title>`)
+        .replace(
+          /<meta name="description" content="[^"]*"\s*\/>/,
+          `<meta name="description" content="${escapeHtml(meta.description)}" />`,
+        );
+      res.status(200).set({ "Content-Type": "text/html" }).end(fullHtml);
+    } catch (err) {
+      if (!isProd && vite) vite.ssrFixStacktrace(err as Error);
+      next(err);
+    }
+  });
+  app.listen(port, "0.0.0.0", () => {
+    console.log(`SSR server listening on port ${port}`);
+  });
+}
+bootstrap();
+
+artifacts/teen-news/vite.config.ts
+
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+import path from "path";
+import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
+const port = Number(process.env.PORT) || 5173;
+const basePath = process.env.BASE_PATH ?? "/";
+export default defineConfig({
+  base: basePath,
+  plugins: [
+    react(),
+    tailwindcss(),
+    runtimeErrorOverlay(),
+    ...(process.env.NODE_ENV !== "production" &&
+    process.env.REPL_ID !== undefined
+      ? [
+          await import("@replit/vite-plugin-cartographer").then((m) =>
+            m.cartographer({
+              root: path.resolve(import.meta.dirname, ".."),
+            }),
+          ),
+          await import("@replit/vite-plugin-dev-banner").then((m) =>
+            m.devBanner(),
+          ),
+        ]
+      : []),
+  ],
+  resolve: {
+    alias: {
+      "@": path.resolve(import.meta.dirname, "src"),
+      "@assets": path.resolve(import.meta.dirname, "..", "..", "attached_assets"),
+    },
+    dedupe: ["react", "react-dom"],
+  },
+  root: path.resolve(import.meta.dirname),
+  build: {
+    outDir: path.resolve(import.meta.dirname, "dist/public"),
+    emptyOutDir: true,
+  },
+  server: {
+    port,
+    host: "0.0.0.0",
+    allowedHosts: true,
+    fs: { strict: true },
+  },
+  preview: {
+    port,
+    host: "0.0.0.0",
+    allowedHosts: true,
+  },
+});
+
+artifacts/teen-news/src/main.tsx
+
+import React from "react";
+import { hydrateRoot } from "react-dom/client";
+import App from "./App";
+import "./index.css";
+hydrateRoot(document.getElementById("root")!, <App />);
+
+artifacts/teen-news/src/entry-server.tsx
+
+import React from "react";
+import { renderToString } from "react-dom/server";
+import { Router, Switch, Route } from "wouter";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import Home from "@/pages/home";
+import ArticlePage from "@/pages/article";
+import AdminPage from "@/pages/admin";
+import NotFound from "@/pages/not-found";
+export function render(url: string, base: string) {
+  const basePath = base === "/" ? "" : base;
+  const urlPath = url.split("?")[0];
+  const routerPath = urlPath.startsWith(basePath)
+    ? urlPath.slice(basePath.length) || "/"
+    : urlPath;
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  const html = renderToString(
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <Router hook={() => [routerPath, () => {}]} base={basePath}>
+          <Switch>
+            <Route path="/" component={Home} />
+            <Route path="/articles/:id" component={ArticlePage} />
+            <Route path="/admin" component={AdminPage} />
+            <Route component={NotFound} />
+          </Switch>
+        </Router>
+      </TooltipProvider>
+    </QueryClientProvider>
+  );
+  return { html };
+}
+
+artifacts/teen-news/src/App.tsx
+
+import { useState, useEffect } from "react";
+import { Switch, Route, Router as WouterRouter } from "wouter";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Toaster } from "@/components/ui/toaster";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import NotFound from "@/pages/not-found";
+import Home from "@/pages/home";
+import ArticlePage from "@/pages/article";
+import AdminPage from "@/pages/admin";
+const queryClient = new QueryClient();
+function ClientOnly({ children }: { children: React.ReactNode }) {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  if (!mounted) return null;
+  return <>{children}</>;
+}
+function Router() {
+  return (
+    <Switch>
+      <Route path="/" component={Home} />
+      <Route path="/articles/:id" component={ArticlePage} />
+      <Route path="/admin" component={AdminPage} />
+      <Route component={NotFound} />
+    </Switch>
+  );
+}
+function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
+          <Router />
+        </WouterRouter>
+        <ClientOnly>
+          <Toaster />
+        </ClientOnly>
+      </TooltipProvider>
+    </QueryClientProvider>
+  );
+}
+export default App;
+
+artifacts/teen-news/src/index.css
+
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,200..800&family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=Space+Mono:ital,wght@0,400;0,700;1,400;1,700&display=swap');
+@import "tailwindcss";
+@import "tw-animate-css";
+@plugin "@tailwindcss/typography";
+@custom-variant dark (&:is(.dark *));
+@theme inline {
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-card-border: hsl(var(--card-border));
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-popover-border: hsl(var(--popover-border));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-primary-border: var(--primary-border);
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-secondary-border: var(--secondary-border);
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-muted-border: var(--muted-border);
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-accent-border: var(--accent-border);
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-destructive-border: var(--destructive-border);
+  --color-politics: hsl(var(--politics));
+  --color-health: hsl(var(--health));
+  --color-entertainment: hsl(var(--entertainment));
+  --color-science: hsl(var(--science));
+  --color-engaging-stories: hsl(var(--engaging-stories));
+  --color-trending: hsl(var(--trending));
+  --font-sans: 'DM Sans', sans-serif;
+  --font-display: 'Bricolage Grotesque', sans-serif;
+  --font-mono: 'Space Mono', monospace;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+:root {
+  --background: 60 5% 96%;
+  --foreground: 0 0% 9%;
+  --border: 0 0% 15%;
+  --input: 0 0% 85%;
+  --ring: 320 100% 55%;
+  --card: 0 0% 100%;
+  --card-foreground: 0 0% 9%;
+  --card-border: 0 0% 15%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 0 0% 9%;
+  --popover-border: 0 0% 85%;
+  --primary: 320 100% 55%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 0 0% 90%;
+  --secondary-foreground: 0 0% 9%;
+  --muted: 0 0% 90%;
+  --muted-foreground: 0 0% 40%;
+  --accent: 320 100% 55%;
+  --accent-foreground: 0 0% 100%;
+  --destructive: 0 84% 60%;
+  --destructive-foreground: 0 0% 100%;
+  --politics: 230 100% 60%;
+  --health: 120 100% 40%;
+  --entertainment: 271 81% 56%;
+  --science: 188 94% 43%;
+  --engaging-stories: 38 92% 50%;
+  --trending: 320 100% 55%;
+  --radius: 0rem;
+}
+.dark {
+  --background: 0 0% 5%;
+  --foreground: 0 0% 98%;
+  --border: 0 0% 20%;
+  --input: 0 0% 20%;
+  --ring: 320 100% 55%;
+  --card: 0 0% 8%;
+  --card-foreground: 0 0% 98%;
+  --card-border: 0 0% 20%;
+  --popover: 0 0% 8%;
+  --popover-foreground: 0 0% 98%;
+  --popover-border: 0 0% 20%;
+  --primary: 320 100% 55%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 0 0% 15%;
+  --secondary-foreground: 0 0% 98%;
+  --muted: 0 0% 15%;
+  --muted-foreground: 0 0% 65%;
+  --accent: 320 100% 55%;
+  --accent-foreground: 0 0% 100%;
+  --destructive: 0 62.8% 30.6%;
+  --destructive-foreground: 0 0% 98%;
+}
+@layer base {
+  * { @apply border-border; }
+  body { @apply font-sans antialiased bg-background text-foreground; }
+  h1, h2, h3, h4, h5, h6 { @apply font-display tracking-tight; }
+}
+
+artifacts/teen-news/src/pages/home.tsx
+
+import React, { useState } from "react";
+import { useGetNews, useGetTrendingNews, useGetIntro, getGetNewsQueryKey, getGetTrendingNewsQueryKey, getGetIntroQueryKey, Category } from "@workspace/api-client-react";
+import NewsCard from "@/components/news-card";
+import TrendingSection from "@/components/trending-section";
+import CategoryTabs from "@/components/category-tabs";
+import EmptyState from "@/components/empty-state";
+import SkeletonCard from "@/components/skeleton-card";
+import { Link } from "wouter";
+export default function Home() {
+  const [activeCategory, setActiveCategory] = useState<Category>("global-politics");
+  const { data: trendingArticles, isLoading: isLoadingTrending } = useGetTrendingNews({
+    query: { queryKey: getGetTrendingNewsQueryKey() }
+  });
+  const { data: categoryArticles, isLoading: isLoadingCategory } = useGetNews(
+    { category: activeCategory },
+    { query: { queryKey: getGetNewsQueryKey({ category: activeCategory }) } }
+  );
+  const { data: intro } = useGetIntro({
+    query: { queryKey: getGetIntroQueryKey() }
+  });
+  return (
+    <div className="min-h-[100dvh] w-full bg-background flex flex-col">
+      <header className="sticky top-0 z-50 w-full border-b-4 border-foreground bg-background py-4 px-6 md:px-10 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <div className="w-8 h-8 bg-foreground rounded-full animate-pulse" />
+          <h1 className="text-3xl font-display font-black uppercase tracking-tighter">TEEN NEWS HUB</h1>
+        </div>
+        <div className="flex items-center gap-6">
+          <div className="hidden md:flex font-mono text-sm font-bold uppercase" suppressHydrationWarning>
+            {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}
+          </div>
+          <Link href="/admin" className="font-mono text-sm font-bold uppercase hover:text-primary transition-colors underline underline-offset-4 decoration-2">
+            Admin
+          </Link>
+        </div>
+      </header>
+      {intro?.text && (
+        <div className="w-full border-b-4 border-foreground bg-primary text-primary-foreground px-6 md:px-10 py-4">
+          <p className="font-sans text-lg font-medium max-w-7xl mx-auto">{intro.text}</p>
+        </div>
+      )}
+      <main className="flex-1 w-full max-w-7xl mx-auto pb-20">
+        <TrendingSection articles={trendingArticles} isLoading={isLoadingTrending} />
+        <div className="mt-16 px-6 md:px-10">
+          <CategoryTabs activeCategory={activeCategory} onCategoryChange={setActiveCategory} />
+          
+          <div className="mt-8">
+            {isLoadingCategory ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+                {[1, 2, 3, 4, 5, 6].map((i) => <SkeletonCard key={i} />)}
+              </div>
+            ) : !categoryArticles || categoryArticles.length === 0 ? (
+              <EmptyState category={activeCategory} />
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+                {categoryArticles.map((article, idx) => (
+                  <div
+                    key={article.id}
+                    className="animate-in fade-in slide-in-from-bottom-8 duration-500 fill-mode-both"
+                    style={{ animationDelay: `${idx * 100}ms` }}
+                  >
+                    <NewsCard article={article} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+artifacts/teen-news/src/pages/article.tsx
+
+import React from "react";
+import { useParams, Link } from "wouter";
+import { useGetArticle, getGetArticleQueryKey } from "@workspace/api-client-react";
+import { ArrowLeft, Clock, Calendar, AlertCircle, Loader2 } from "lucide-react";
+export default function ArticlePage() {
+  const params = useParams();
+  const id = params.id as string;
+  const { data: article, isLoading, isError } = useGetArticle(id, {
+    query: { queryKey: getGetArticleQueryKey(id) }
+  });
+  if (isLoading) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-background flex flex-col items-center justify-center">
+        <Loader2 className="w-16 h-16 animate-spin text-primary" />
+        <p className="mt-6 font-display text-2xl font-black uppercase animate-pulse">Loading Story...</p>
+      </div>
+    );
+  }
+  if (isError || !article) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-background flex flex-col items-center justify-center p-6 text-center">
+        <AlertCircle className="w-24 h-24 text-destructive mb-6" />
+        <h1 className="font-display text-5xl font-black uppercase mb-4">Story Not Found</h1>
+        <p className="font-mono text-xl mb-8 max-w-md">We couldn't track down this article. It might have been moved or deleted.</p>
+        <Link href="/" className="px-8 py-4 bg-primary text-primary-foreground border-4 border-foreground font-display font-black text-2xl uppercase hover:-translate-y-2 transition-transform">
+          Back to Hub
+        </Link>
+      </div>
+    );
+  }
+  const getCategoryColor = (category: string) => {
+    switch (category) {
+      case "global-politics": return "bg-politics";
+      case "health": return "bg-health";
+      case "entertainment": return "bg-entertainment";
+      case "science": return "bg-science";
+      case "engaging-stories": return "bg-engaging-stories";
+      default: return "bg-foreground";
+    }
+  };
+  const getCategoryTextColor = (category: string) => {
+    switch (category) {
+      case "global-politics": return "text-politics";
+      case "health": return "text-health";
+      case "entertainment": return "text-entertainment";
+      case "science": return "text-science";
+      case "engaging-stories": return "text-engaging-stories";
+      default: return "text-foreground";
+    }
+  };
+  const categoryBg = getCategoryColor(article.category);
+  const categoryText = getCategoryTextColor(article.category);
+  return (
+    <div className="min-h-[100dvh] w-full bg-background flex flex-col">
+      <header className="sticky top-0 z-50 w-full border-b-4 border-foreground bg-background py-4 px-6 md:px-10 flex items-center justify-between">
+        <Link href="/" className="flex items-center gap-2 group hover:text-primary transition-colors">
+          <ArrowLeft className="w-8 h-8 group-hover:-translate-x-1 transition-transform" />
+          <span className="font-display text-2xl font-black uppercase tracking-tighter hidden sm:inline">Back</span>
+        </Link>
+        <div className="font-display text-2xl font-black uppercase tracking-tighter">TEEN NEWS HUB</div>
+      </header>
+      <main className="flex-1 w-full max-w-4xl mx-auto pb-20">
+        <article className="px-6 md:px-10 mt-10">
+          <div className="mb-10 space-y-6 animate-in fade-in slide-in-from-bottom-8 duration-700">
+            <div className={`inline-block px-4 py-2 border-4 border-foreground font-mono font-bold text-lg uppercase bg-background ${categoryText}`}>
+              {article.category.replace("-", " ")}
+            </div>
+            <h1 className="font-display text-5xl md:text-7xl font-black uppercase leading-[0.9] tracking-tighter break-words">
+              {article.title}
+            </h1>
+            <div className="flex flex-wrap items-center gap-6 py-6 border-y-4 border-foreground font-mono font-bold uppercase text-sm text-muted-foreground">
+              <div className="flex items-center gap-2 text-foreground">
+                <Calendar className="w-5 h-5" />
+                {new Date(article.publishedAt).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
+              </div>
+              {article.readTime && (
+                <div className="flex items-center gap-2">
+                  <Clock className="w-5 h-5" />
+                  {article.readTime} Min Read
+                </div>
+              )}
+            </div>
+          </div>
+          {article.imageUrl && (
+            <div className="relative w-full aspect-[21/9] border-4 border-foreground mb-12 bg-muted animate-in fade-in slide-in-from-bottom-8 duration-700 delay-150 fill-mode-both">
+              <div className={`absolute -inset-4 ${categoryBg} -z-10 translate-y-4 -translate-x-4`} />
+              <img src={article.imageUrl} alt={article.title} className="w-full h-full object-cover" />
+            </div>
+          )}
+          <div className="prose prose-xl prose-p:font-sans prose-p:text-xl prose-p:leading-relaxed prose-p:text-foreground prose-headings:font-display prose-headings:font-black prose-headings:uppercase prose-a:text-primary hover:prose-a:text-foreground max-w-none animate-in fade-in slide-in-from-bottom-8 duration-700 delay-300 fill-mode-both">
+            {article.content.split('\n\n').map((paragraph, idx) => {
+              if (!paragraph.trim()) return null;
+              return <p key={idx} className="mb-6">{paragraph}</p>;
+            })}
+          </div>
+        </article>
+      </main>
+    </div>
+  );
+}
+
+artifacts/teen-news/src/pages/admin.tsx
+
+import React, { useState, useEffect } from "react";
+import {
+  useListArticles, useCreateArticle, useUpdateArticle, useDeleteArticle,
+  useGetIntro, useUpdateIntro, getListArticlesQueryKey, getGetIntroQueryKey,
+  Category, NewsArticle, setAdminPassword,
+} from "@workspace/api-client-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Edit2, Trash2, Plus, Loader2, Lock, MessageSquare } from "lucide-react";
+import { Link } from "wouter";
+const SESSION_KEY = "admin_unlocked";
+function LockScreen({ onUnlock }: { onUnlock: (password: string) => void }) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [isChecking, setIsChecking] = useState(false);
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setIsChecking(true);
+    try {
+      const res = await fetch("/api/admin/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      if (res.ok) {
+        onUnlock(password);
+      } else {
+        setError("Wrong password. Try again.");
+        setPassword("");
+      }
+    } catch {
+      setError("Could not connect. Try again.");
+    } finally {
+      setIsChecking(false);
+    }
+  };
+  return (
+    <div className="min-h-[100dvh] w-full bg-background flex flex-col items-center justify-center p-6">
+      <div className="w-full max-w-sm border-4 border-foreground bg-card p-8 relative">
+        <div className="absolute -inset-4 bg-foreground -z-10 translate-y-4 -translate-x-4" />
+        <div className="flex flex-col items-center gap-6">
+          <div className="w-16 h-16 bg-foreground text-background flex items-center justify-center border-4 border-foreground">
+            <Lock className="w-8 h-8" />
+          </div>
+          <div className="text-center">
+            <h1 className="font-display text-3xl font-black uppercase tracking-tighter">Admin CMS</h1>
+            <p className="font-mono text-sm text-muted-foreground mt-1 uppercase">Teen News Hub</p>
+          </div>
+          <form onSubmit={handleSubmit} className="w-full space-y-4">
+            <div className="space-y-2">
+              <label className="font-mono font-bold uppercase text-xs">Password</label>
+              <input
+                type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+                autoFocus required
+                className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background"
+                placeholder="Enter password..."
+              />
+            </div>
+            {error && <p className="font-mono text-sm font-bold text-destructive uppercase">{error}</p>}
+            <button type="submit" disabled={isChecking || !password}
+              className="w-full py-3 bg-primary text-primary-foreground border-4 border-foreground font-display font-black text-xl uppercase hover:-translate-y-1 transition-transform disabled:opacity-50 flex items-center justify-center gap-2"
+            >
+              {isChecking && <Loader2 className="animate-spin w-5 h-5" />}
+              {isChecking ? "Checking..." : "Unlock"}
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
+export default function AdminPage() {
+  const [isUnlocked, setIsUnlocked] = useState(() => sessionStorage.getItem(SESSION_KEY) !== null);
+  useEffect(() => {
+    const stored = sessionStorage.getItem(SESSION_KEY);
+    if (stored) setAdminPassword(stored);
+  }, []);
+  const handleUnlock = (password: string) => {
+    sessionStorage.setItem(SESSION_KEY, password);
+    setAdminPassword(password);
+    setIsUnlocked(true);
+  };
+  if (!isUnlocked) return <LockScreen onUnlock={handleUnlock} />;
+  return <AdminCMS />;
+}
+function AdminCMS() {
+  const queryClient = useQueryClient();
+  const { data: articles, isLoading } = useListArticles({ query: { queryKey: getListArticlesQueryKey() } });
+  const createArticle = useCreateArticle();
+  const updateArticle = useUpdateArticle();
+  const deleteArticle = useDeleteArticle();
+  const { data: introData } = useGetIntro({ query: { queryKey: getGetIntroQueryKey() } });
+  const updateIntro = useUpdateIntro();
+  const [introText, setIntroText] = useState("");
+  const [introSaved, setIntroSaved] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [formData, setFormData] = useState({
+    title: "", category: "global-politics" as Category,
+    summary: "", content: "", imageUrl: "", readTime: "",
+  });
+  useEffect(() => { if (introData?.text != null) setIntroText(introData.text); }, [introData?.text]);
+  const resetForm = () => {
+    setEditingId(null);
+    setFormData({ title: "", category: "global-politics", summary: "", content: "", imageUrl: "", readTime: "" });
+  };
+  const handleSaveIntro = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await updateIntro.mutateAsync({ data: { text: introText || null } });
+    queryClient.invalidateQueries({ queryKey: getGetIntroQueryKey() });
+    setIntroSaved(true);
+    setTimeout(() => setIntroSaved(false), 2000);
+  };
+  const handleEdit = (article: NewsArticle) => {
+    setEditingId(article.id);
+    setFormData({
+      title: article.title, category: article.category as Category,
+      summary: article.summary, content: article.content,
+      imageUrl: article.imageUrl || "", readTime: article.readTime?.toString() || "",
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  const handleDelete = async (id: string) => {
+    if (!window.confirm("Are you sure you want to delete this article?")) return;
+    await deleteArticle.mutateAsync({ id });
+    queryClient.invalidateQueries({ queryKey: getListArticlesQueryKey() });
+  };
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload = {
+      title: formData.title, category: formData.category,
+      summary: formData.summary, content: formData.content,
+      imageUrl: formData.imageUrl || null,
+      readTime: formData.readTime ? parseInt(formData.readTime, 10) : null,
+    };
+    if (editingId) {
+      await updateArticle.mutateAsync({ id: editingId, data: payload });
+    } else {
+      await createArticle.mutateAsync({ data: payload });
+    }
+    queryClient.invalidateQueries({ queryKey: getListArticlesQueryKey() });
+    resetForm();
+  };
+  const getCategoryColor = (category: string) => {
+    switch (category) {
+      case "global-politics": return "text-politics border-politics";
+      case "health": return "text-health border-health";
+      case "entertainment": return "text-entertainment border-entertainment";
+      case "science": return "text-science border-science";
+      case "engaging-stories": return "text-engaging-stories border-engaging-stories";
+      default: return "text-foreground border-foreground";
+    }
+  };
+  const isSaving = createArticle.isPending || updateArticle.isPending;
+  return (
+    <div className="min-h-[100dvh] w-full bg-background flex flex-col font-sans">
+      <header className="sticky top-0 z-50 w-full border-b-4 border-foreground bg-background py-4 px-6 flex items-center justify-between">
+        <Link href="/" className="font-display text-2xl font-black uppercase tracking-tighter hover:text-primary transition-colors">
+          &larr; Back to Hub
+        </Link>
+        <div className="flex items-center gap-4">
+          <div className="font-mono text-xl font-bold uppercase">Admin CMS</div>
+          <button onClick={() => { sessionStorage.removeItem(SESSION_KEY); setAdminPassword(null); window.location.reload(); }}
+            className="font-mono text-xs font-bold uppercase border-2 border-foreground px-3 py-1.5 hover:bg-muted transition-colors"
+          >Lock</button>
+        </div>
+      </header>
+      <main className="flex-1 w-full max-w-5xl mx-auto p-6 md:p-10 space-y-12">
+        <section className="bg-card border-4 border-foreground p-6 md:p-8 relative">
+          <div className="absolute -inset-4 bg-foreground -z-10 translate-y-4 -translate-x-4" />
+          <h2 className="font-display text-3xl font-black uppercase mb-2 flex items-center gap-3"><MessageSquare /> Site Intro</h2>
+          <p className="font-mono text-sm text-muted-foreground mb-6">Shown as a banner at the top of the home page. Leave blank to hide it.</p>
+          <form onSubmit={handleSaveIntro} className="space-y-4">
+            <textarea rows={3} value={introText} onChange={(e) => setIntroText(e.target.value)}
+              className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background resize-none"
+              placeholder="Write a welcome message, announcement, or intro for readers..."
+            />
+            <button type="submit" disabled={updateIntro.isPending}
+              className="px-8 py-3 bg-primary text-primary-foreground border-4 border-foreground font-display font-black text-xl uppercase hover:-translate-y-1 transition-transform disabled:opacity-50 flex items-center gap-2"
+            >
+              {updateIntro.isPending && <Loader2 className="animate-spin w-5 h-5" />}
+              {introSaved ? "Saved!" : "Save Intro"}
+            </button>
+          </form>
+        </section>
+        <section className="bg-card border-4 border-foreground p-6 md:p-8 relative">
+          <div className="absolute -inset-4 bg-foreground -z-10 translate-y-4 -translate-x-4" />
+          <h2 className="font-display text-3xl font-black uppercase mb-6 flex items-center gap-3">
+            {editingId ? <><Edit2 /> Edit Article</> : <><Plus /> New Article</>}
+          </h2>
+          <form onSubmit={handleSubmit} className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="space-y-2">
+                <label className="font-mono font-bold uppercase text-sm">Title *</label>
+                <input required type="text" value={formData.title}
+                  onChange={(e) => setFormData({ ...formData, title: e.target.value })}
+                  className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background"
+                  placeholder="Article Title..."
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="font-mono font-bold uppercase text-sm">Category *</label>
+                <select required value={formData.category}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value as Category })}
+                  className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background appearance-none rounded-none"
+                >
+                  <option value="global-politics">Global Politics</option>
+                  <option value="health">Health</option>
+                  <option value="entertainment">Entertainment</option>
+                  <option value="science">Science</option>
+                  <option value="engaging-stories">Engaging Stories</option>
+                </select>
+              </div>
+            </div>
+            <div className="space-y-2">
+              <label className="font-mono font-bold uppercase text-sm">Summary (shown on cards) *</label>
+              <textarea required rows={2} value={formData.summary}
+                onChange={(e) => setFormData({ ...formData, summary: e.target.value })}
+                className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background resize-none"
+                placeholder="Brief summary shown on article cards..."
+              />
+            </div>
+            <div className="space-y-2">
+              <label className="font-mono font-bold uppercase text-sm">Content *</label>
+              <textarea required rows={12} value={formData.content}
+                onChange={(e) => setFormData({ ...formData, content: e.target.value })}
+                className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background resize-y"
+                placeholder="Full article content..."
+              />
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="space-y-2">
+                <label className="font-mono font-bold uppercase text-sm">Image URL (optional)</label>
+                <input type="url" value={formData.imageUrl}
+                  onChange={(e) => setFormData({ ...formData, imageUrl: e.target.value })}
+                  className="w-full border-4 border-foreground p-3 font-sans text-lg focus:outline-none focus:ring-4 focus:ring-primary bg-background"
+                  placeholder="https://..."
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="font-mono font-bold uppercase text-sm">Read Time in minutes (optional)</label>
+                <input type="number" min="1" value={formData.readTime}
+                  onChange={(e) => setF **…**
